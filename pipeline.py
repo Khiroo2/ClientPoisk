@@ -164,6 +164,14 @@ def load_queue(path):
         return data
     except (OSError,ValueError):return {}
 
+def cached_cards(state):
+    if not state.get('cache_ready') or not state.get('run_id'):return
+    db=e.connect()
+    try:
+        for payload, in db.execute('SELECT payload FROM last_cards WHERE run=? ORDER BY rowid',(state['run_id'],)):
+            yield json.loads(payload)
+    finally:db.close()
+
 class Worker:
     def __init__(self,opts,notify,resume=None):
         self.opts=opts.copy()
@@ -223,7 +231,15 @@ class Worker:
     def run(self):
         error=''
         jobs=self.state['jobs']
+        cache=None
         try:
+            cache=e.connect()
+            with cache:
+                cache.execute('CREATE TABLE IF NOT EXISTS last_cards(run TEXT, job TEXT, src TEXT, payload TEXT, PRIMARY KEY(run,job,src))')
+                cache.execute('DELETE FROM last_cards WHERE run<>?',(self.state['run_id'],))
+                if not self.opts.get('remember'):
+                    cache.execute('DELETE FROM last_cards')
+            self.state['cache_ready']=bool(self.opts.get('remember'))
             self.checkpoint()
             for i,(city,service) in enumerate(self.plan):
                 if self.stop.is_set():break
@@ -238,6 +254,14 @@ class Worker:
                 if active & {0,1}:
                     try:
                         for ev in self.maps(city,service,active):
+                            if 'card' in ev and self.opts.get('remember'):
+                                card=ev['card']
+                                src=card.get('src') or json.dumps([card.get(k) for k in ('name','addr','phone')])
+                                payload=json.dumps(dict(id=ev['id'],card=card,city=city,service=service,
+                                    date=datetime.now().strftime('%d.%m.%Y')),ensure_ascii=False)
+                                with cache:
+                                    cache.execute('INSERT OR REPLACE INTO last_cards VALUES(?,?,?,?)',
+                                        (self.state['run_id'],self.job_key(i,ev['id']),src,payload))
                             if ev.get('blocked'):self.blocked.add(ev['id'])
                             if ev.get('finished'):
                                 j=ev['id'];result[SOURCES[j]]=ev['msg']
@@ -278,4 +302,6 @@ class Worker:
         except Exception as err:
             error=str(err)[:130]
             self.state['complete']=False
+        finally:
+            if cache is not None:cache.close()
         self.send(dict(end=True,error=error,complete=self.state['complete'],blocked=sorted(self.blocked),log=self.state['log']))

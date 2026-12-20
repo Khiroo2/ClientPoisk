@@ -40,11 +40,11 @@ class Database(ttk.Frame):
         self.search=tk.StringVar()
         self.scope=tk.StringVar(value='Подходящие')
         ttk.Label(top,text='Поиск').pack(side='left',padx=(0,8))
-        ttk.Entry(top,textvariable=self.search,width=18).pack(side='left',ipady=1)
-        self.filter=ttk.Combobox(top,textvariable=self.scope,state='readonly',width=18,
+        ttk.Entry(top,textvariable=self.search,width=15).pack(side='left',ipady=1)
+        self.filter=ttk.Combobox(top,textvariable=self.scope,state='readonly',width=16,
             values=('Подходящие','Все компании','Новый','Написали','Не связываться'))
         self.filter.pack(side='left',padx=8,ipady=1)
-        self.export_btn=ttk.Button(top,text='Экспорт выборки CSV',command=self.export)
+        self.export_btn=ttk.Button(top,text='Экспорт CSV',command=self.export)
         self.export_btn.pack(side='right')
         ttk.Button(top,text='Резервная копия',command=self.backup).pack(side='right',padx=8)
         self.import_btn=ttk.Menubutton(top,text='Импорт ▾')

@@ -1,6 +1,7 @@
 """Offline regression tests; never access maps or the user's working database."""
 import json
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,7 +25,7 @@ class Reliability(unittest.TestCase):
         return dict(dict(name='Альфа',city='Самара',addr='',phone='+7 999 123 45 67',
                          site=False,chat='',src='',provider=0),**changes)
     def test_separate_companies_same_phone(self):
-        with e.connect() as db:
+        with closing(e.connect()) as db, db:
             self.assertEqual(e.put(db,self.row()),0)
             self.assertEqual(e.put(db,self.row(city='Казань')),0)
             self.assertEqual(e.put(db,self.row(name='Бета')),0)
@@ -33,13 +34,13 @@ class Reliability(unittest.TestCase):
         rows=[self.card(),self.card(city='Казань'),self.card(name='Бета'),self.card(provider=1)]
         self.assertEqual(len(p.candidates(rows,set())),3)
     def test_branch_distinct_address(self):
-        with e.connect() as db:
+        with closing(e.connect()) as db, db:
             self.assertEqual(e.put(db,self.row(address='Ленина 1')),0)
             self.assertEqual(e.put(db,self.row(address='Ленина 2')),0)
         rows=[self.card(addr='Ленина 1'),self.card(addr='Ленина 2'),self.card()]
         self.assertGreaterEqual(len(p.candidates(rows,set())),2)
     def test_exact_card_ban(self):
-        with e.connect() as db:
+        with closing(e.connect()) as db, db:
             e.put(db,self.row(phone='',src='https://2gis.ru/samara/firm/123'),status='Не связываться')
         row=self.card(phone='89999990000',name='Новое название',src='https://2gis.ru/kazan/firm/123?foo=1')
         self.assertEqual(p.candidates([row],p.exclusions()),[])
@@ -47,7 +48,7 @@ class Reliability(unittest.TestCase):
         f=e.DB.parent/'contacts.csv'
         f.write_text('Компания;Город;Телефон 1;Телефон 2;ВК;Telegram;Сайт;Источник\n'
                      'Альфа;Самара;89991234567;89997654321;alfagroup;@alfachat;—;https://yandex.ru/maps/org/alfa/123/\n',encoding='utf8')
-        with e.connect() as db:
+        with closing(e.connect()) as db, db:
             self.assertEqual(e.ingest(db,f,Event(),lambda _:None),[1,0,0])
             first=db.execute('SELECT phone,chat,site FROM firms').fetchone()
             self.assertEqual(len(ident.phones(first[0])),2)
@@ -62,7 +63,7 @@ class Reliability(unittest.TestCase):
     def test_osm_sources_not_import_filename(self):
         f=e.DB.parent/'contacts.csv'
         f.write_text('Компания;Город;Телефон\nАльфа;Самара;89991234567\nБета;Самара;89990001122\n',encoding='utf8')
-        with e.connect() as db:
+        with closing(e.connect()) as db, db:
             e.ingest(db,f,Event(),lambda _:None)
             items=[dict(type='node',id=1,tags={'name':'Альфа','phone':'89991234567'}),
                    dict(type='node',id=2,tags={'name':'Бета','phone':'89990001122'})]
@@ -108,7 +109,7 @@ class Reliability(unittest.TestCase):
     def test_new_osm_run_separate(self):
         items=[dict(type='node',id=i,tags={'name':f'Компания {i}'}) for i in range(50)]
         stop=Event()
-        with e.connect() as db:
+        with closing(e.connect()) as db, db:
             e.search(db,'Самара','Клининг',stop,lambda _:stop.set(),lambda *a:items,limit=50,run_id='old')
             self.assertEqual(len(list(p.osm_cards('Самара','Клининг',50,'old'))),20)
             e.search(db,'Самара','Клининг',Event(),lambda _:None,lambda *a:items[:5],limit=5,run_id='new')
@@ -130,7 +131,7 @@ class Reliability(unittest.TestCase):
         import zipfile
         with zipfile.ZipFile(dest) as z:self.assertIn('companies.sqlite',z.namelist())
     def test_import_conflict_preserved(self):
-        with e.connect() as db:
+        with closing(e.connect()) as db, db:
             e.put(db,self.row(address='Ленина 1',src='https://2gis.ru/samara/firm/1'))
             e.put(db,self.row(address='Ленина 2',src='https://2gis.ru/samara/firm/2'))
             f=e.DB.parent/'conflict.csv'

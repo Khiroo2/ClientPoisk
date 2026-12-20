@@ -53,5 +53,34 @@ with TemporaryDirectory() as tmp:
         assert ui.worker is None and len(ui.visible)==50,ui.status.cget('text')
         assert (p.e.DB.parent/'Отчёт-КлиентПоиск.txt').is_file()
         ui.close()
-        print('Queue, limits, timeout recovery, report and UI OK')
+        # Reopen the UI after a partial run. Only the unfinished source may run again.
+        opts=dict(p.DEFAULT,providers=[0,1],remember=True,social=False)
+        worker=p.Worker(opts,lambda ev:None)
+        demo=dict(name='Демо',phone='+7 000 000-00-01',site=False,chat='',addr='',src='https://example.invalid/1')
+        worker.maps=lambda *args:iter([dict(id=0,card=demo),dict(id=0,finished=True,ok=True,msg='OK'),
+                                      dict(id=1,finished=True,ok=False,msg='Ошибка')])
+        worker.run()
+        assert demo['phone'] not in worker.path.read_text(encoding='utf8')
+        root=app.tk.Tk();root.withdraw();ui=app.App(root)
+        assert len(ui.visible)==1 and ui.remember.get()
+        calls=[]
+        def finish(self,city,service,active):
+            calls.append(active)
+            yield dict(id=1,finished=True,ok=True,msg='OK')
+        with patch.object(p.Worker,'maps',finish):
+            ui.resume.invoke()
+            for _ in range(150):
+                root.update()
+                if ui.worker is None:break
+                time.sleep(.025)
+        assert calls==[{1}] and ui.previous['complete'] and len(ui.visible)==1,calls
+        ui.close()
+        root=app.tk.Tk();root.withdraw();ui=app.App(root)
+        assert len(ui.visible)==1
+        ui.close()
+        next_run=p.Worker(dict(opts,remember=False),lambda ev:None)
+        next_run.maps=lambda *args:iter([dict(id=0,card=demo)])
+        next_run.run()
+        assert not list(p.cached_cards(worker.state))
+        print('Restart, cache cleanup, queue, limits, report and UI OK')
     else:print("Queue, limits, timeout recovery OK; GUI skipped")

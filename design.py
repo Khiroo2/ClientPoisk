@@ -53,7 +53,7 @@ def header(root):
                             2+offset, 25+offset, 25+offset, 2+offset, 25+offset, fill=color)
     tk.Label(bar, text='КлиентПоиск', font=('Segoe UI', -23, 'bold'),
              bg=NAVY, fg='white').pack(side='left')
-    tk.Label(bar, text='4.2', font=('Segoe UI', -12, 'bold'), bg='#2B4163',
+    tk.Label(bar, text='4.3', font=('Segoe UI', -12, 'bold'), bg='#2B4163',
              fg='#DDE8FB', padx=6, pady=2).pack(side='left', padx=10)
     return bar
 

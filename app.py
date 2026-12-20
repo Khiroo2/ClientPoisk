@@ -9,7 +9,7 @@ import identity as ident
 from social import profiles,buttons
 from archive_view import REGIONS,map_links,Database
 from pipeline import (Worker,DEFAULT,SOURCES,datetime,keys,candidates,evaluate,
-                      exclusions,save_json,tasks,QUEUE_NAME,load_queue)
+                      exclusions,save_json,tasks,QUEUE_NAME,load_queue,cached_cards)
 
 class App:
     def __init__(self,r):
@@ -63,7 +63,10 @@ class App:
         self.filters={}
         for key,label in [('site','Сайт не найден'),('bot','Бот не найден'),('social','Есть ВК или Telegram'),('contact','Есть контакт'),('new','Только новые')]:
             var=tk.BooleanVar(value=opts[key]);self.filters[key]=var
-            ttk.Checkbutton(f,text=label,variable=var,command=self.refresh).pack(side='left',padx=(0,17))
+            ttk.Checkbutton(f,text=label,variable=var,command=self.refresh).pack(side='left',padx=(0,9))
+        self.remember=tk.BooleanVar(value=bool(opts.get('remember')))
+        keep=ttk.Checkbutton(f,text='Сохранять карточки карт',variable=self.remember)
+        keep.pack(side='right');self.inputs.append(keep)
         self.stats=ui.metrics(page)
         line=ttk.Frame(page)
         line.pack(fill='x',pady=(11,9))
@@ -73,11 +76,11 @@ class App:
         line.bind('<Configure>',lambda ev:self.status.configure(wraplength=max(400,ev.width-145)))
         self.note=ttk.Label(page,text='Двойной щелчок открывает карточку.',foreground=ui.MUTED,font=('Segoe UI',-13))
         self.note.pack(side='bottom',anchor='w',pady=(0,8))
-        ttk.Label(page,text='Карточки 2ГИС и Яндекс Карт временные. Наличие сайта и бота проверяйте вручную.',foreground=ui.MUTED,font=('Segoe UI',-13)).pack(side='bottom',anchor='w',pady=(5,2))
+        ttk.Label(page,text='Если включено сохранение, карточки 2ГИС и Яндекс Карт остаются в базе до следующего поиска.',foreground=ui.MUTED,font=('Segoe UI',-13)).pack(side='bottom',anchor='w',pady=(5,2))
         wrap=tk.Frame(page,bg='white',highlightthickness=1,highlightbackground=ui.LINE)
         wrap.pack(fill='both',expand=True)
         self.table=t=ttk.Treeview(wrap,columns=list(range(7)),show='headings',selectmode='browse')
-        for i,(label,width) in enumerate(zip(['Компания','Город','Телефон','Профиль ↗','Диалог ↗','Рейтинг / отзывы','Источник'],[165,102,150,144,114,141,120])):
+        for i,(label,width) in enumerate(zip(['Компания','Город','Телефон','Профиль ↗','Диалог ↗','Рейтинг / отзывы','Источник'],[165,102,150,136,108,132,174])):
             t.heading(i,text=label,anchor='w');t.column(i,width=width,minwidth=60)
         bar=ttk.Scrollbar(wrap,orient='vertical',command=t.yview)
         bar.pack(side='right',fill='y');t.configure(yscrollcommand=bar.set);t.pack(fill='both',expand=True)
@@ -90,6 +93,15 @@ class App:
         r.protocol('WM_DELETE_WINDOW',self.close)
         r.bind('<Escape>',lambda event:self.archive() if self.in_base and event.widget.winfo_toplevel()==r else None)
         self.timer=r.after(140,self.tick)
+
+        if self.previous.get('cache_ready'):
+            try:
+                for event in cached_cards(self.previous):self.accept_card(event)
+                self.reload_blocked()
+                self.status.configure(text=f'Восстановлено карточек карт: {len(self.rows)}')
+            except Exception as err:
+                self.previous['cache_ready']=False
+                self.status.configure(text='Не удалось восстановить карточки: '+str(err)[:100])
 
     def archive(self):
         if self.in_base:
@@ -107,7 +119,7 @@ class App:
 
     def options(self):
         return dict(cities=self.city.get(),services=self.service.get(),limit=self.limit.get(),
-            providers=[i for i,v in enumerate(self.providers) if v.get()],night=self.night.get(),
+            providers=[i for i,v in enumerate(self.providers) if v.get()],night=self.night.get(),remember=self.remember.get(),
             **{k:v.get() for k,v in self.filters.items()})
 
     def toggle(self,resume=False):
@@ -117,6 +129,8 @@ class App:
         opts=self.options()
         if resume:
             saved=self.previous['options']
+            if opts['remember']!=bool(saved.get('remember')):
+                return messagebox.showinfo('Очередь','Для продолжения верните прежнее значение флажка сохранения карточек. Изменить его можно при новом поиске.')
             if any(str(opts[k])!=str(saved[k]) for k in ('cities','services','providers','limit')):
                 return messagebox.showinfo('Очередь','Верните исходные города, услуги, лимит и источники либо начните новый поиск.')
         try:plan=tasks(opts)
@@ -127,7 +141,7 @@ class App:
             if self.previous.get('legacy'):
                 if not messagebox.askyesno('Продолжение 4.2','Старая очередь не учитывала завершение отдельных источников. Начать проверку её запросов заново?'):
                     return
-            elif any(key.rsplit(':',1)[-1] in ('0','1') and status=='done' for key,status in self.previous.get('jobs',{}).items()):
+            elif not self.previous.get("cache_ready") and any(key.rsplit(':',1)[-1] in ('0','1') and status=='done' for key,status in self.previous.get('jobs',{}).items()):
                 repeat=messagebox.askyesnocancel('Продолжение после перезапуска',
                     'Карточки 2ГИС и Яндекс Карт были временными и не сохранены. Повторить уже завершённые проверки этих источников?\n\nДа — повторить; Нет — продолжить только незавершённые; Отмена — не запускать.')
                 if repeat is None:return
@@ -146,7 +160,7 @@ class App:
         self.go.configure(text='Остановить',style='Stop.TButton')
         self.hint.configure(text='Поиск запущен. Ждём первые карточки…')
         for w in self.inputs:w.configure(state='disabled')
-        self.status.configure(text=f'Запросов в очереди: {len(plan)}. Карточки 2ГИС и Яндекса доступны только в текущем окне.')
+        self.status.configure(text=f'Запросов в очереди: {len(plan)}')
         Thread(target=self.worker.run,daemon=True).start()
 
     def close(self):
@@ -156,6 +170,17 @@ class App:
             self.r.after(350,self.close)
         else:
             self.r.after_cancel(self.timer);self.r.destroy()
+
+    def accept_card(self,event):
+        card=dict(event['card'],provider=event.get('id',2),service=event['service'],date=event.get('date') or datetime.now().strftime('%d.%m.%Y'))
+        card.setdefault('city',event['city'])
+        key=ident.source_key(card.get('src')) or card.get('firm_id') or (card.get('name'),card.get('addr'),card.get('phone'))
+        identity=(card['provider'],card['city'],card['service'],key)
+        if identity in self.seen:
+            self.rows[self.seen[identity]]=card
+        else:
+            self.seen[identity]=len(self.rows)
+            self.rows.append(card)
 
     def tick(self):
         try:
@@ -176,15 +201,7 @@ class App:
                     self.write_report()
                     continue
                 if 'card' in event:
-                    card=dict(event['card'],provider=event.get('id',2),service=event['service'],date=datetime.now().strftime('%d.%m.%Y'))
-                    card.setdefault('city',event['city'])
-                    key=ident.source_key(card.get('src')) or card.get('firm_id') or (card.get('name'),card.get('addr'),card.get('phone'))
-                    identity=(card['provider'],card['city'],card['service'],key)
-                    if identity in self.seen:
-                        self.rows[self.seen[identity]]=card;dirty=True
-                    else:
-                        self.seen[identity]=len(self.rows)
-                        self.rows.append(card);dirty=True
+                    self.accept_card(event);dirty=True
                 elif 'miss' in event:self.misses+=1;dirty=True
                 elif 'summary' in event:self.log.append([self.prefix,event['summary']])
                 else:
@@ -200,14 +217,23 @@ class App:
     def refresh(self):
         self.visible,self.counts=evaluate(self.rows,self.blocked,self.options())
         c=self.counts
-        self.table.delete(*self.table.get_children())
+        old=self.table.get_children()
+        selected=self.table.selection()
+        selected_values=self.table.item(selected[0],'values')[:3] if selected else None
+        if selected:self.table.selection_remove(*selected)
+        if len(old)>len(self.visible):self.table.delete(*old[len(self.visible):])
         for i,row in enumerate(self.visible):
             cards=row[5]
             item=max(cards,key=lambda x:int(x.get('reviews') or 0))
             rating=(item.get('rating') or '—')+' / '+(item.get('reviews') or '—')
             nets=profiles(row[2])
             labels=' / '.join(dict.fromkeys(net[0] for net in nets))
-            self.table.insert('','end',iid=str(i),tags=('alt',) if i%2 else (),values=(row[0],item.get('city',''),row[1],labels or '—','Написать ↗' if nets else '—',rating,row[4]))
+            values=(row[0],item.get('city',''),row[1],labels or '—','Написать ↗' if nets else '—',rating,row[4])
+            if i>=len(old):
+                self.table.insert('','end',iid=str(i),tags=('alt',) if i%2 else (),values=values)
+            elif self.table.item(str(i),'values')!=values:
+                self.table.item(str(i),values=values)
+            if selected_values==values[:3]:self.table.selection_set(str(i))
         if self.visible:
             self.empty.place_forget()
         else:
