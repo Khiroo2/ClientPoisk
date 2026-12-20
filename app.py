@@ -5,23 +5,24 @@ from urllib.parse import quote
 from threading import Thread
 from queue import Queue,Empty
 import engine as e
+import identity as ident
 from social import profiles,buttons
 from archive_view import REGIONS,map_links,Database
 from pipeline import (Worker,DEFAULT,SOURCES,datetime,keys,candidates,evaluate,
-                      exclusions,save_json,tasks)
+                      exclusions,save_json,tasks,QUEUE_NAME,load_queue)
 
 class App:
     def __init__(self,r):
         self.r=r
-        r.title('КлиентПоиск 4.2')
+        r.title('КлиентПоиск 4.3')
         r.geometry(f'{min(1250,r.winfo_screenwidth()-32)}x{min(800,r.winfo_screenheight()-90)}')
         r.minsize(975,605)
         ui.theme(r)
-        self.rows=[];self.visible=[];self.blocked={};self.worker=None;self.seen=set()
+        self.rows=[];self.visible=[];self.blocked={};self.worker=None;self.seen={}
         self.events=Queue();self.misses=0;self.in_base=False;self.log=[]
-        self.settings=e.DB.parent/'queue-v4.json'
-        try:self.previous=json.loads(self.settings.read_text(encoding='utf8'))
-        except (OSError,ValueError):self.previous={}
+        self.settings=e.DB.parent/QUEUE_NAME
+        self.previous=load_queue(self.settings) or load_queue(e.DB.parent/'queue-v4.json')
+        self.resume_cold=True
         opts={**DEFAULT,**self.previous.get('options',{})}
         header=ui.header(r)
         self.nav=ttk.Button(header,text='База и импорт',style='Nav.TButton',command=self.archive)
@@ -30,7 +31,7 @@ class App:
         self.size.pack(side='right',padx=14)
         self.search_page=page=ttk.Frame(r)
         page.pack(fill='both',expand=True,padx=22)
-        self.db_page=Database(r,self.reload_blocked)
+        self.db_page=Database(r,self.reload_blocked,lambda:self.worker is not None)
         settings=ui.panel(page)
         f=tk.Frame(settings,bg='white')
         f.pack(fill='x',padx=16,pady=(10,5))
@@ -52,7 +53,7 @@ class App:
             var=tk.BooleanVar(value=i in opts['providers']);self.providers.append(var)
             w=ttk.Checkbutton(f,text=k,variable=var);w.pack(side='left',padx=(0,14));self.inputs.append(w)
         self.night=tk.BooleanVar(value=opts['night'])
-        w=ttk.Checkbutton(f,text='Ночной режим',variable=self.night);w.pack(side='left');self.inputs.append(w)
+        w=ttk.Checkbutton(f,text='Без ручных проверок',variable=self.night);w.pack(side='left');self.inputs.append(w)
         ttk.Button(f,text='Отчёт',command=self.report).pack(side='right')
         self.resume=ttk.Button(f,text='Продолжить',command=lambda:self.toggle(True))
         if self.previous and not self.previous.get('complete'):self.resume.pack(side='right',padx=8)
@@ -60,7 +61,7 @@ class App:
         f.pack(fill='x',padx=16,pady=(3, 10))
         ui.caption(f,'Фильтры').pack(side='left',padx=(0,14))
         self.filters={}
-        for key,label in [('site','Без сайта'),('bot','Без бота'),('social','Есть ВК или Telegram'),('contact','Есть контакт'),('new','Только новые')]:
+        for key,label in [('site','Сайт не найден'),('bot','Бот не найден'),('social','Есть ВК или Telegram'),('contact','Есть контакт'),('new','Только новые')]:
             var=tk.BooleanVar(value=opts[key]);self.filters[key]=var
             ttk.Checkbutton(f,text=label,variable=var,command=self.refresh).pack(side='left',padx=(0,17))
         self.stats=ui.metrics(page)
@@ -70,8 +71,9 @@ class App:
         self.status=ttk.Label(line,text='Профиль открывает страницу компании, «Написать» открывает диалог.',foreground=ui.MUTED)
         self.status.pack(side='left',padx=15,fill='x',expand=True)
         line.bind('<Configure>',lambda ev:self.status.configure(wraplength=max(400,ev.width-145)))
-        self.note=ttk.Label(page,text='Двойной щелчок открывает карточку. Результаты с карт временные. Сайт и бот требуют проверки.',foreground=ui.MUTED,font=('Segoe UI',-13))
-        self.note.pack(side='bottom',anchor='w',pady=10)
+        self.note=ttk.Label(page,text='Двойной щелчок открывает карточку.',foreground=ui.MUTED,font=('Segoe UI',-13))
+        self.note.pack(side='bottom',anchor='w',pady=(0,8))
+        ttk.Label(page,text='Карточки 2ГИС и Яндекс Карт временные. Наличие сайта и бота проверяйте вручную.',foreground=ui.MUTED,font=('Segoe UI',-13)).pack(side='bottom',anchor='w',pady=(5,2))
         wrap=tk.Frame(page,bg='white',highlightthickness=1,highlightbackground=ui.LINE)
         wrap.pack(fill='both',expand=True)
         self.table=t=ttk.Treeview(wrap,columns=list(range(7)),show='headings',selectmode='browse')
@@ -121,6 +123,18 @@ class App:
         except ValueError as ex:return messagebox.showinfo('Очередь',str(ex))
         if not resume and self.previous and not self.previous.get('complete'):
             if not messagebox.askyesno('Очередь','Заменить незавершённую очередь новым поиском?'):return
+        if resume and self.resume_cold:
+            if self.previous.get('legacy'):
+                if not messagebox.askyesno('Продолжение 4.2','Старая очередь не учитывала завершение отдельных источников. Начать проверку её запросов заново?'):
+                    return
+            elif any(key.rsplit(':',1)[-1] in ('0','1') and status=='done' for key,status in self.previous.get('jobs',{}).items()):
+                repeat=messagebox.askyesnocancel('Продолжение после перезапуска',
+                    'Карточки 2ГИС и Яндекс Карт были временными и не сохранены. Повторить уже завершённые проверки этих источников?\n\nДа — повторить; Нет — продолжить только незавершённые; Отмена — не запускать.')
+                if repeat is None:return
+                if repeat:
+                    for key,status in list(self.previous['jobs'].items()):
+                        if key.rsplit(':',1)[-1] in ('0','1') and status=='done':self.previous['jobs'][key]='retry'
+        self.resume_cold=False
         self.resume.pack_forget()
         if not resume:
             self.rows=[];self.seen.clear();self.misses=0
@@ -128,6 +142,7 @@ class App:
         self.reload_blocked()
         self.worker=Worker(opts,self.events.put,self.previous if resume else None)
         self.worker.state['options']=opts
+        self.worker.state.pop('legacy',None)
         self.go.configure(text='Остановить',style='Stop.TButton')
         self.hint.configure(text='Поиск запущен. Ждём первые карточки…')
         for w in self.inputs:w.configure(state='disabled')
@@ -143,37 +158,44 @@ class App:
             self.r.after_cancel(self.timer);self.r.destroy()
 
     def tick(self):
-        dirty=False
-        for _ in range(120):
-            try:event=self.events.get_nowait()
-            except Empty:break
-            if 'end' in event:
-                self.previous=self.worker.state;self.worker=None
-                self.go.configure(text='Начать поиск',style='Go.TButton')
-                for w in self.inputs:w.configure(state='normal')
-                if not event['complete']:self.resume.pack(side='right',padx=8)
-                self.log=event['log']
-                self.reload_blocked()
-                result='Очередь завершена' if event['complete'] else 'Очередь прервана'
-                if event['blocked']:result+=' • недоступны: '+', '.join(SOURCES[i] for i in event['blocked'])
-                self.status.configure(text=event['error'] or result+'   •   Подробности в отчёте')
-                self.write_report()
-                continue
-            if 'card' in event:
-                card=dict(event['card'],provider=event.get('id',2),service=event['service'],date=datetime.now().strftime('%d.%m.%Y'))
-                card.setdefault('city',event['city'])
-                identity=(card['provider'],card['city'],card['service'],card['src'])
-                if identity not in self.seen:
-                    self.seen.add(identity)
-                    self.rows.append(card);dirty=True
-            elif 'miss' in event:self.misses+=1;dirty=True
-            elif 'summary' in event:self.log.append([self.prefix,event['summary']])
-            else:
-                if 'task' in event:self.prefix=event['task'];self.info={}
-                if 'msg' in event:self.info[event['id']]=event['msg']
-                self.status.configure(text=event.get('error') or self.prefix+'    '+ '    '.join(SOURCES[k]+' — '+v for k,v in self.info.items()))
-        if dirty:self.refresh()
-        self.timer=self.r.after(180,self.tick)
+        try:
+            dirty=False
+            for _ in range(120):
+                try:event=self.events.get_nowait()
+                except Empty:break
+                if 'end' in event:
+                    self.previous=self.worker.state;self.worker=None
+                    self.go.configure(text='Начать поиск',style='Go.TButton')
+                    for w in self.inputs:w.configure(state='normal')
+                    if not event['complete']:self.resume.pack(side='right',padx=8)
+                    self.log=event['log']
+                    self.reload_blocked()
+                    result='Все источники завершены' if event['complete'] else 'Есть незавершённые проверки — можно продолжить'
+                    if event['blocked']:result+=' • недоступны: '+', '.join(SOURCES[i] for i in event['blocked'])
+                    self.status.configure(text=event['error'] or result+'   •   Подробности в отчёте')
+                    self.write_report()
+                    continue
+                if 'card' in event:
+                    card=dict(event['card'],provider=event.get('id',2),service=event['service'],date=datetime.now().strftime('%d.%m.%Y'))
+                    card.setdefault('city',event['city'])
+                    key=ident.source_key(card.get('src')) or card.get('firm_id') or (card.get('name'),card.get('addr'),card.get('phone'))
+                    identity=(card['provider'],card['city'],card['service'],key)
+                    if identity in self.seen:
+                        self.rows[self.seen[identity]]=card;dirty=True
+                    else:
+                        self.seen[identity]=len(self.rows)
+                        self.rows.append(card);dirty=True
+                elif 'miss' in event:self.misses+=1;dirty=True
+                elif 'summary' in event:self.log.append([self.prefix,event['summary']])
+                else:
+                    if 'task' in event:self.prefix=event['task'];self.info={}
+                    if 'msg' in event:self.info[event['id']]=event['msg']
+                    self.status.configure(text=event.get('error') or self.prefix+'    '+ '    '.join(SOURCES[k]+' — '+v for k,v in self.info.items()))
+            if dirty:self.refresh()
+        except Exception as err:
+            self.status.configure(text='Ошибка интерфейса: '+str(err)[:160])
+        finally:
+            self.timer=self.r.after(180,self.tick)
 
     def refresh(self):
         self.visible,self.counts=evaluate(self.rows,self.blocked,self.options())

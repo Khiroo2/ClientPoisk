@@ -1,29 +1,71 @@
-import csv, json, sqlite3, re, zipfile
+import csv, json, sqlite3, re, zipfile, tempfile
 from pathlib import Path
 import osm
-from urllib.parse import urlsplit
+import identity as ident
+from threading import Lock
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / 'data'
 DB = DATA / 'companies.sqlite'
 COLS = ['Компания','Город','Адрес','Телефон','Сайт','Связь','Источник','Статус']
+SCHEMA_VERSION=43
+_SCHEMA_LOCK=Lock()
+
 def connect(path=None):
-    if path is None: DB.parent.mkdir(parents=True,exist_ok=True)
-    db=sqlite3.connect(path or DB)
-    if path is None and not db.execute("SELECT 1 FROM sqlite_master WHERE name='osm_runs'").fetchone() and db.execute("SELECT 1 FROM sqlite_master WHERE name='firms'").fetchone():
-        backup=DB.with_name('before-update.sqlite')
-        if not backup.exists():
-            copy=sqlite3.connect(backup)
-            try: db.backup(copy)
-            finally: copy.close()
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS firms(id INTEGER PRIMARY KEY,name,city,address,phone,site,chat,source,status DEFAULT 'Новый');
-    CREATE TABLE IF NOT EXISTS aliases(k TEXT PRIMARY KEY,firm INTEGER);
-    CREATE TABLE IF NOT EXISTS osm_runs(q TEXT PRIMARY KEY,city,service,offset,body,done);
-    CREATE TABLE IF NOT EXISTS matches(q,firm,PRIMARY KEY(q,firm));
-    CREATE TABLE IF NOT EXISTS sources(firm INTEGER,src TEXT,PRIMARY KEY(firm,src));
-    INSERT OR IGNORE INTO sources SELECT id,source FROM firms WHERE source!='';
-    """)
+    target=Path(path or DB)
+    target.parent.mkdir(parents=True,exist_ok=True)
+    db=sqlite3.connect(target,timeout=10)
+    db.execute("PRAGMA busy_timeout=10000")
+    with _SCHEMA_LOCK:
+        if db.execute("PRAGMA user_version").fetchone()[0]<SCHEMA_VERSION:
+            # Back up before the first migration; do not overwrite a prior backup.
+            if path is None and db.execute("SELECT 1 FROM sqlite_master WHERE name='firms'").fetchone():
+                backup=target.with_name('before-4.3.sqlite')
+                if not backup.exists():
+                    copy=sqlite3.connect(backup)
+                    try:db.backup(copy)
+                    finally:copy.close()
+            try:
+                db.executescript("""
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS firms(id INTEGER PRIMARY KEY,name,city,address,phone,site,chat,source,status DEFAULT 'Новый');
+                CREATE TABLE IF NOT EXISTS aliases(k TEXT PRIMARY KEY,firm INTEGER);
+                CREATE TABLE IF NOT EXISTS osm_runs(q TEXT PRIMARY KEY,city,service,offset,body,done);
+                CREATE TABLE IF NOT EXISTS matches(q,firm,PRIMARY KEY(q,firm));
+                CREATE TABLE IF NOT EXISTS sources(firm INTEGER,src TEXT,PRIMARY KEY(firm,src));
+                CREATE TABLE IF NOT EXISTS identity_claims(k TEXT NOT NULL,firm INTEGER NOT NULL,PRIMARY KEY(k,firm));
+                CREATE INDEX IF NOT EXISTS identity_firm ON identity_claims(firm);
+                CREATE TABLE IF NOT EXISTS review_conflicts(source TEXT NOT NULL,row_number INTEGER NOT NULL,reason TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(source,row_number,payload));
+                CREATE INDEX IF NOT EXISTS matches_firm ON matches(firm);
+                INSERT OR IGNORE INTO sources SELECT id,source FROM firms WHERE source!='';
+                """)
+                if not any(r[1]=='src' for r in db.execute('PRAGMA table_info(matches)')):
+                    db.execute("ALTER TABLE matches ADD COLUMN src TEXT NOT NULL DEFAULT ''")
+                for i,*row in db.execute('SELECT id,name,city,address,phone,site,chat,source FROM firms').fetchall():
+                    card=ident.record(row)
+                    sites,links=ident.site_contacts(card['site'])
+                    if sites!=card['site'] or links:
+                        card['chat']=ident.join([card['chat'],links])
+                        db.execute('UPDATE firms SET site=?,chat=? WHERE id=?',(sites,card['chat'],i))
+                    keys=ident.strong(card)|ident.weak(card)
+                    for (src,) in db.execute('SELECT src FROM sources WHERE firm=?',(i,)):
+                        key=ident.source_key(src)
+                        if key:keys.add(key)
+                    for (k,) in db.execute('SELECT k FROM aliases WHERE firm=?',(i,)):
+                        # Preserve historical phones and exact map IDs, not legacy
+                        # host aliases that could incorrectly merge branches.
+                        if k.startswith('tel:'):keys.add('p'+k[4:])
+                        elif k.startswith(('gis:','ym:','addr:')):keys.add(k)
+                        elif ident.source_key(k):keys.add(ident.source_key(k))
+                        elif k.startswith('contact:'):keys.update(ident.weak({'chat':k[8:]}))
+                    db.executemany('INSERT OR IGNORE INTO identity_claims VALUES(?,?)',[(k,i) for k in keys])
+                db.execute("""UPDATE matches SET src=COALESCE(
+                    (SELECT src FROM sources WHERE firm=matches.firm AND src LIKE 'https://www.openstreetmap.org/%' ORDER BY src LIMIT 1),'')
+                    WHERE src=''""")
+                db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+                db.commit()
+            except Exception:
+                db.rollback();db.close();raise
     return db
 
 def norm(s):
@@ -45,42 +87,46 @@ def ingest_many(db,paths,stop,report):
     return counts
 
 def put(db,row,uid='',status='Новый'):
+    row=[str(v or '').strip() for v in row]
     name,city,addr,phone,site,chat,src=row
-    if not name: return 2
-    keys=[]
-    if uid: keys.append('gis:'+uid)
-    ym=re.search(r'yandex\.(?:ru|com)/maps/org/(?:[^/]+/)?(\d+)',src)
-    if ym: keys.append('ym:'+ym[1])
-    if src.startswith('https://www.openstreetmap.org/'): keys.append(src)
-    if addr: keys.append('addr:'+repr(tuple(map(norm,(name,city,addr)))))
-    digits=re.sub(r'\D','',re.split('[,;/|]',phone)[0])
-    if len(digits)==11 and digits[0] in '78': digits=digits[1:]
-    if 7<=len(digits)<=15: keys.append('tel:'+digits)
-    if site:
-        try: host=urlsplit(site if '://' in site else '//'+site).hostname
-        except ValueError: host=None
-        if host and '.' in host and host not in ('vk.com','t.me','wa.me','2gis.ru','ok.ru','taplink.cc'):
-            keys.append('host:'+host.removeprefix('www.'))
-    if chat: keys.append('contact:'+chat.casefold())
-    if not keys: keys.append('weak:'+repr((norm(name),norm(city),src)))
-    ids={x[0] for k in keys for x in db.execute('SELECT firm FROM aliases WHERE k=?',(k,))}
-    if len(ids)>1: return 2
+    if not name:return 2
+    if status not in ('Новый','Написали','Не связываться'):status='Новый'
+    site,links=ident.site_contacts(site)
+    row=[name,city,addr,phone,site,ident.join([chat,links]),src]
+    card=ident.record(row)
+    strong=ident.strong(card)
+    if uid:strong.add('gis:'+uid)
+    weak=ident.weak(card)
+    if not db.in_transaction:db.execute('BEGIN IMMEDIATE')
+    def lookup(keys):
+        return {i for k in keys for (i,) in db.execute('SELECT firm FROM identity_claims WHERE k=?',(k,))}
+    ids=lookup(strong)
+    if len(ids)>1:return 2
+    if not ids:
+        for i in lookup(weak):
+            old=db.execute('SELECT name,city,address,phone,site,chat,source FROM firms WHERE id=?',(i,)).fetchone()
+            if old and ident.compatible(ident.record(old),card):ids.add(i)
+        if len(ids)>1:return 2
     if ids:
         i=ids.pop()
         old=db.execute('SELECT name,city,address,phone,site,chat,source FROM firms WHERE id=?',(i,)).fetchone()
-        if chat and old[5] and chat.casefold() not in old[5].casefold():
-            old=list(old)
-            old[5]+=' • '+chat
-        db.execute('UPDATE firms SET name=?,city=?,address=?,phone=?,site=?,chat=?,source=? WHERE id=?',
-                   [a or b for a,b in zip(old,row)]+[i])
+        if not old:return 2
+        # Observed newer non-empty fields win; retain multiple contacts and
+        # their identifiers so historical exclusion rules remain effective.
+        new=[row[0] or old[0], row[1] or old[1],row[2] or old[2],
+             ident.join([row[3],old[3]]),row[4] or old[4],
+             ident.join([row[5],old[5]]),row[6] if ident.source_key(row[6]) else old[6] or row[6]]
+        db.execute('UPDATE firms SET name=?,city=?,address=?,phone=?,site=?,chat=?,source=? WHERE id=?',new+[i])
         result=1
     else:
         i=db.execute('INSERT INTO firms(name,city,address,phone,site,chat,source,status) VALUES(?,?,?,?,?,?,?,?)',row+[status]).lastrowid
         result=0
     if status=='Не связываться' or (status!='Новый' and db.execute('SELECT status FROM firms WHERE id=?',(i,)).fetchone()[0]=='Новый'):
         db.execute('UPDATE firms SET status=? WHERE id=?',(status,i))
-    db.executemany('INSERT OR IGNORE INTO aliases VALUES(?,?)',[(k,i) for k in keys])
-    if src: db.execute('INSERT OR IGNORE INTO sources VALUES(?,?)',(i,src))
+    db.executemany('INSERT OR IGNORE INTO identity_claims VALUES(?,?)',[(k,i) for k in strong|weak])
+    # Old alias table is retained for compatibility, but is no longer the
+    # decision maker for shared phone numbers.
+    if src:db.execute('INSERT OR IGNORE INTO sources VALUES(?,?)',(i,src))
     return result
 
 def rows(path):
@@ -116,27 +162,37 @@ def ingest(db,path,stop,report):
             return next((str(v).strip() for h,v in zip(headers,line) if v and h in options.split('|')),'')
         src=get('источник|источник (url)|ссылка|url|ссылка на карточку|ссылка на организацию') or path.name
         m=re.search(r'2gis\.\w+/(?:[^/]+/)?firm/(\d+)',src)
-        channels=['связь','telegram','телеграм','вконтакте','vk','e-mail','email','почта или чат','telegram-бот','бот','whatsapp']
-        contacts=' • '.join(dict.fromkeys(str(v).strip() for h,v in zip(headers,line) if v and h in channels))
-        row=[get(fields),get('город|city'),get('адрес|address'),get('телефон|phone|телефон компании|телефоны|phones'),
-             get('веб-сайт|сайт|website|site|сайты|websites'),contacts,src]
+        channels=['связь','telegram','телеграм','вконтакте','вк','vk','e-mail','email','почта или чат','telegram-бот','бот','whatsapp']
+        contacts=ident.join(ident.contact_value(v,h) for h,v in zip(headers,line) if v and h in channels)
+        def get_all(options):
+            return ident.join(str(v).strip() for h,v in zip(headers,line) if v and h in options.split('|'))
+        row=[get(fields),get('город|city'),get('адрес|address'),get_all('телефон|phone|телефон компании|телефоны|phones'),
+             get_all('веб-сайт|сайт|website|site|сайты|websites'),contacts,src]
         row[6]=row[6].split(' © OpenStreetMap contributors')[0]
         row=[v[1:] if v.startswith(("'+","'=","'-","'@")) else v for v in row]
-        counts[put(db,row,m[1] if m else '',get('статус') or 'Новый')]+=1
+        result=put(db,row,m[1] if m else '',get('статус') or 'Новый')
+        counts[result]+=1
+        if result==2:
+            reason='Конфликт идентификаторов или пустое название; запись не объединена'
+            db.execute('INSERT OR IGNORE INTO review_conflicts VALUES(?,?,?,?)',(str(path.name),n+1,reason,json.dumps([*row,get('статус') or 'Новый'],ensure_ascii=False)))
+            report(f'Строка {n+1}: {reason}. См. «Конфликты» в базе.')
         if n%50==0:
             db.commit()
             report(f'Прочитано строк: {n}')
     db.commit()
     return counts
 
-def tag(city,service):
-    return city.strip().casefold()+' • '+service.strip().casefold()
+def tag(city,service,limit=None,run_id=None):
+    base=city.strip().casefold()+' • '+service.strip().casefold()
+    if limit is not None:base+=f' • лимит={int(limit)}'
+    if run_id:base+=' • запуск='+run_id
+    return base
 
-def search(db,city,service,stop,report,request=osm.fetch):
-    q=tag(city,service)
+def search(db,city,service,stop,report,request=osm.fetch,*,limit=None,resume=True,run_id=None):
+    q=tag(city,service,limit,run_id)
     run=db.execute('SELECT offset,body,done FROM osm_runs WHERE q=?',(q,)).fetchone()
     counts=[0,0,0]
-    if run and not run[2]:
+    if resume and run and not run[2]:
         start,items=run[0],json.loads(run[1])
     else:
         items=request(city,service,stop,report)
@@ -153,14 +209,17 @@ def search(db,city,service,stop,report,request=osm.fetch):
                 row=osm.record(city,item)
                 result=put(db,row)
                 counts[result]+=1
-                if result!=2:
-                    db.execute('INSERT OR IGNORE INTO matches SELECT ?,firm FROM aliases WHERE k=?',(q,row[-1]))
+                if result==2:
+                    db.execute('INSERT OR IGNORE INTO review_conflicts VALUES(?,?,?,?)',(row[-1],0,'Конфликт OSM: запись не объединена',json.dumps(row,ensure_ascii=False)))
+                else:
+                    key=ident.source_key(row[-1])
+                    db.execute('INSERT OR REPLACE INTO matches(q,firm,src) SELECT ?,firm,? FROM identity_claims WHERE k=?',(q,row[-1],key))
             start+=len(batch)
             db.execute('UPDATE osm_runs SET offset=? WHERE q=?',(start,q))
         report(f'Сохранено {start} из {len(items)} • новых {counts[0]} • совпадений {counts[1]}')
     with db:
         db.execute("UPDATE osm_runs SET done=1,body='' WHERE q=?",(q,))
-    if not items: raise ValueError('Совпадений в OpenStreetMap нет. Попробуйте другое название услуги.')
+    if not items:report('Совпадений в OpenStreetMap нет.')
     return counts
 
 def export(path,records):
@@ -172,3 +231,21 @@ def export(path,records):
                 row=list(row)
                 row[6]+=' © OpenStreetMap contributors, ODbL https://osm.org/copyright'
             out.writerow(["'"+v if v.lstrip().startswith(('=','+','-','@')) else v for v in row])
+
+def backup(path):
+    """Export a consistent private backup; do not upload or publish it."""
+    dest=Path(path)
+    if dest.suffix.lower()!='.zip':raise ValueError('Выберите файл ZIP.')
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        snapshot=Path(tmp)/'companies.sqlite'
+        db=connect()
+        copy=sqlite3.connect(snapshot)
+        try:db.backup(copy)
+        finally:copy.close();db.close()
+        archive=Path(tmp)/'backup.zip'
+        with zipfile.ZipFile(archive,'w',zipfile.ZIP_DEFLATED) as z:
+            z.write(snapshot,'companies.sqlite')
+            for name in ('queue-v5.json','queue-v4.json'):
+                q=DB.parent/name
+                if q.is_file():z.write(q,name)
+        archive.replace(dest)

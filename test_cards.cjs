@@ -2,7 +2,7 @@ const {chromium}=require('playwright')
 const {run}=require('./maps.cjs')
 const assert=require('node:assert/strict')
 ;(async()=>{
- const b=await chromium.launch({channel:'chrome',headless:true})
+ const b=await chromium.launch({...(process.env.CLIENT_TEST_BROWSER_PATH?{executablePath:process.env.CLIENT_TEST_BROWSER_PATH}:process.env.CLIENT_TEST_BROWSER==='chromium'?{}:{channel:'chrome'}),headless:true})
  const ctx=await b.newContext({serviceWorkers:'block'})
  const events=[]
  const write=process.stdout.write.bind(process.stdout)
@@ -32,6 +32,8 @@ const assert=require('node:assert/strict')
   assert.equal(cards[1].card.reviews,'23')
   assert.equal(events.filter(x=>x.miss).length,1)
   assert.equal(cards[0].card.phone,'+70000000000')
-  write('Local map fixtures OK\n')
+  assert.equal(events.find(x=>x.finished&&x.id===0).ok,false)
+  assert.equal(events.find(x=>x.finished&&x.id===1).ok,true)
+  write('Local map fixtures OK; partial source not marked complete\n')
  }finally{process.stdout.write=write;await b.close()}
 })()

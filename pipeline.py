@@ -1,12 +1,13 @@
 from collections import Counter
 from datetime import datetime
 import shutil
-import json,os,subprocess,re,time
+import json,os,subprocess,re,time,uuid
 from pathlib import Path
 from queue import Queue,Empty
 from threading import Thread,Event
 from urllib.parse import urlsplit
 import engine as e
+import identity as ident
 from social import profiles
 from archive_view import map_links
 
@@ -33,34 +34,41 @@ def tasks(opts):
     return [(c,s) for c in cities for s in services]
 
 def keys(row):
-    ids=set()
-    for net,name,_,_ in profiles(row['chat']):
-        ids.add('social:'+net+':'+name.casefold())
-    for number in re.split('[•;,/]',row['phone']):
-        num=re.sub(r'\D','',number)
-        if len(num)==10 or len(num)==11 and num[0] in '78':ids.add('p'+num[-10:])
-    for contact in row['chat'].split(' • '):
-        token=contact.strip().casefold().split('?')[0].rstrip('/')
-        if token and token not in ('https://t.me','https://vk.com','https://wa.me'):
-            ids.add('c'+token)
-    if row.get('src'):ids.add('url:'+row['src'])
-    if row.get('city') and row.get('addr') and row.get('name'):
-        ids.add('a:'+str(tuple(e.norm(row[k]) for k in ('city','name','addr'))))
-    return ids
+    return ident.strong(row)|ident.weak(row)
+
+class Exclusions:
+    def __init__(self):
+        self.by_strong={}
+        self.by_weak={}
+    def causes(self,row):
+        causes=set()
+        for key in ident.strong(row):
+            for _,_,reasons in self.by_strong.get(key,[]):causes.update(reasons)
+        candidates={}
+        for key in ident.weak(row):
+            for i,old,reasons in self.by_weak.get(key,[]):
+                if ident.compatible(row,old):candidates[i]=reasons
+        # A weak shared contact must not exclude multiple possible companies.
+        if len(candidates)==1:causes.update(next(iter(candidates.values())))
+        return causes
 
 def exclusions():
     db=e.connect()
-    blocked={}
+    blocked=Exclusions()
     try:
-        for name,city,addr,phone,chat,site,src,status in db.execute('select name,city,address,phone,chat,site,source,status from firms'):
+        by_firm={}
+        for i,name,city,addr,phone,chat,site,src,status in db.execute('select id,name,city,address,phone,chat,site,source,status from firms'):
             causes=set()
             if site:causes.add('site')
             if e.has_bot(chat):causes.add('bot')
             if status!='Новый':causes.add('new')
             if status=='Не связываться':causes.add('ban')
-            if not causes:continue
-            for key in keys(dict(name=name,city=city,addr=addr,phone=phone,chat=chat,src=src if src.startswith('https://www.openstreetmap.org/') else '')):
-                blocked.setdefault(key,set()).update(causes)
+            by_firm[i]=(i,dict(name=name,city=city,addr=addr,phone=phone,chat=chat,src=src),causes)
+        for key,i in db.execute('SELECT k,firm FROM identity_claims'):
+            entry=by_firm.get(i)
+            if entry:
+                dest=blocked.by_weak if key.startswith(('p','c:')) else blocked.by_strong
+                dest.setdefault(key,[]).append(entry)
     finally:db.close()
     return blocked
 
@@ -72,12 +80,29 @@ def evaluate(records,blocked,opts):
             i=parent[i]
         return i
     seen={};groups={};identity=[]
+    signatures={i:[{ident.norm(r.get(k))}-{''} for k in ('name','city','addr')] for i,r in enumerate(records)}
+    sizes={i:1 for i in range(len(records))}
+    def merge(a,b,strict):
+        a,b=find(a),find(b)
+        if a==b:return
+        merged=[x|y for x,y in zip(signatures[a],signatures[b])]
+        if strict and any(len(x)>1 for x in merged):return
+        if sizes[a]>sizes[b]:a,b=b,a
+        parent[a]=b;sizes[b]+=sizes.pop(a);signatures[b]=merged;signatures.pop(a)
     for i,r in enumerate(records):
-        ids=keys(r)
-        identity.append(ids)
-        for k in ids:
-            if k in seen:parent[find(seen[k])]=find(i)
-            seen[k]=i
+        strong,weak=ident.strong(r),ident.weak(r)
+        identity.append(strong|weak)
+        for k in strong:
+            prior={find(j) for j in seen.get(k,())}
+            for j in prior:merge(j,i,False)
+            seen[k]={find(j) for j in prior|{i}}
+        for k in weak:
+            # Scope by name and check the whole group to avoid transitive
+            # contact matches between incompatible branches.
+            key=(k,ident.norm(r.get('name')))
+            prior={find(j) for j in seen.get(key,())}
+            for j in prior:merge(j,i,True)
+            seen[key]={find(j) for j in prior|{i}}
     for i in range(len(records)):groups.setdefault(find(i),[]).append(i)
     counts=Counter(duplicates=len(records)-len(groups))
     out=[]
@@ -86,8 +111,11 @@ def evaluate(records,blocked,opts):
         items=[records[i] for i in g]
         ids=set().union(*(identity[i] for i in g))
         causes=set()
-        for k in ids:
-            if k in blocked:causes.update(blocked[k] if isinstance(blocked,dict) else {'ban'})
+        if isinstance(blocked,Exclusions):
+            for item in items:causes.update(blocked.causes(item))
+        else:
+            for k in ids:
+                if k in blocked:causes.update(blocked[k] if isinstance(blocked,dict) else {'ban'})
         if 'ban' in causes or opts['new'] and 'new' in causes:counts['old']+=1;continue
         if opts['site'] and ('site' in causes or any(x['site'] for x in items)):counts['site']+=1;continue
         if opts['site'] and any(x.get('uncertain') for x in items):counts['unknown']+=1;continue
@@ -113,12 +141,28 @@ def save_json(path,value):
     temp.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf8')
     temp.replace(path)
 
-def osm_cards(city,service):
+def osm_cards(city,service,limit=None,run_id=None):
     db=e.connect()
     try:
-        for name,place,address,phone,site,chat,src in db.execute('SELECT name,city,address,phone,site,chat,source FROM firms JOIN matches ON firms.id=matches.firm WHERE matches.q=?',(e.tag(city,service),)):
-            yield dict(name=name,city=place,addr=address,phone=phone,site=bool(site),sites=[site] if site else [],chat=chat,src=src,provider=2)
+        for i,name,place,address,phone,site,chat,src in db.execute(
+                'SELECT firms.id,name,city,address,phone,site,chat,matches.src FROM firms JOIN matches ON firms.id=matches.firm WHERE matches.q=? ORDER BY firms.id',
+                (e.tag(city,service,limit,run_id),)):
+            # An import filename is never the identity of an OSM card.
+            yield dict(name=name,city=place,addr=address,phone=phone,site=bool(site),
+                       sites=ident.parts(site),chat=chat,src=src,firm_id=i,provider=2)
     finally:db.close()
+
+QUEUE_NAME='queue-v5.json'
+def load_queue(path):
+    try:
+        data=json.loads(path.read_text(encoding='utf8'))
+        if not isinstance(data,dict) or not isinstance(data.get('options'),dict):return {}
+        if not isinstance(data.get('jobs'),dict):
+            # Old v4 recorded only a shared index and could incorrectly mark
+            # failed sources completed. Keep parameters, not that assertion.
+            data=dict(options=data['options'],jobs={},index=0,log=[],complete=bool(data.get('complete')),legacy=True)
+        return data
+    except (OSError,ValueError):return {}
 
 class Worker:
     def __init__(self,opts,notify,resume=None):
@@ -126,9 +170,22 @@ class Worker:
         self.send=notify
         self.stop=Event()
         self.blocked=set()
-        self.path=e.DB.parent/'queue-v4.json'
-        self.state=resume or dict(options=self.opts,index=0,log=[],complete=False)
+        self.path=e.DB.parent/QUEUE_NAME
+        self.resuming=resume is not None
+        self.state=resume if resume is not None else dict(options=self.opts,index=0,log=[],complete=False,jobs={})
+        self.state.setdefault('jobs',{})
+        self.state.setdefault('run_id',uuid.uuid4().hex)
+        self.state.setdefault('log',[])
         self.plan=tasks(opts)
+
+    def job_key(self,index,provider):return f'{index}:{provider}'
+
+    def checkpoint(self):
+        jobs=self.state['jobs']
+        remaining=[i for i in range(len(self.plan)) if any(jobs.get(self.job_key(i,j))!='done' for j in self.opts['providers'])]
+        self.state['index']=remaining[0] if remaining else len(self.plan)
+        self.state['complete']=not remaining
+        save_json(self.path,self.state)
 
     def maps(self,city,service,active):
         args=[url if i in active else '-' for i,url in enumerate(map_links(city,service))]
@@ -165,16 +222,16 @@ class Worker:
 
     def run(self):
         error=''
+        jobs=self.state['jobs']
         try:
-            save_json(self.path,self.state)
+            self.checkpoint()
             for i,(city,service) in enumerate(self.plan):
-                if i<self.state['index']:
-                    if 2 in self.opts['providers']:
-                        for card in osm_cards(city,service):self.send(dict(card=card,city=city,service=service))
-                    continue
                 if self.stop.is_set():break
-                active=set(self.opts['providers'])-self.blocked
-                if not active:break
+                done={j for j in self.opts['providers'] if jobs.get(self.job_key(i,j))=='done'}
+                if 2 in done:
+                    for card in osm_cards(city,service,self.opts['limit'],self.state['run_id']):self.send(dict(card=card,city=city,service=service))
+                active=set(self.opts['providers'])-done-self.blocked
+                if not active:continue
                 prefix=f'{i+1}/{len(self.plan)}   {city} • {service}'
                 self.send(dict(task=prefix))
                 result={}
@@ -182,35 +239,43 @@ class Worker:
                     try:
                         for ev in self.maps(city,service,active):
                             if ev.get('blocked'):self.blocked.add(ev['id'])
-                            if ev.get('finished'):result[SOURCES[ev['id']]]=ev['msg']
-                            if 'error' in ev:result['Chrome']=ev['error'];self.blocked.update([0,1])
+                            if ev.get('finished'):
+                                j=ev['id'];result[SOURCES[j]]=ev['msg']
+                                jobs[self.job_key(i,j)]='done' if ev.get('ok',False) else 'retry'
+                                self.checkpoint()
+                            if 'error' in ev:result['Chrome']=ev['error'];self.blocked.update(active & {0,1})
                             self.send(dict(ev,city=city,service=service))
                     except (OSError,TimeoutError) as err:
-                        result['Chrome']=str(err);self.blocked.update([0,1])
+                        result['Chrome']=str(err);self.blocked.update(active & {0,1})
                     for j in active & {0,1}:
                         if SOURCES[j] not in result:
                             self.blocked.add(j)
+                            jobs[self.job_key(i,j)]='retry'
                             result[SOURCES[j]]='поиск прерван'
                 if 2 in active and not self.stop.is_set():
-                    db=e.connect()
+                    db=None
                     try:
+                        db=e.connect()
                         def limited(c,s,stop,report):
                             return e.osm.fetch(c,s,stop,report)[:int(self.opts['limit'])]
-                        counts=e.search(db,city,service,self.stop,lambda msg:self.send(dict(id=2,msg=msg)),limited)
+                        counts=e.search(db,city,service,self.stop,lambda msg:self.send(dict(id=2,msg=msg)),limited,
+                                        limit=self.opts['limit'],resume=self.resuming,run_id=self.state['run_id'])
                         result['OSM']=f'Новых {counts[0]}, совпадений {counts[1]}, пропущено {counts[2]}'
-                        for card in osm_cards(city,service):self.send(dict(card=card,city=city,service=service))
+                        for card in osm_cards(city,service,self.opts['limit'],self.state['run_id']):self.send(dict(card=card,city=city,service=service))
+                        jobs[self.job_key(i,2)]='retry' if self.stop.is_set() else 'done'
                     except Exception as err:
                         result['OSM']=str(err)[:160]
+                        jobs[self.job_key(i,2)]='retry'
                         if 'Лимит' in str(err):self.blocked.add(2)
-                    finally:db.close()
-                if self.stop.is_set():break
+                    finally:
+                        if db:db.close()
                 self.state['log'].append([prefix,result])
                 self.send(dict(summary=result))
-                if not (set(self.opts['providers'])-self.blocked):break
-                self.state['index']=i+1
-                save_json(self.path,self.state)
+                self.checkpoint()
+                if self.stop.is_set():break
                 if i+1<len(self.plan) and self.stop.wait(3):break
-            self.state['complete']=self.state['index']==len(self.plan)
-            save_json(self.path,self.state)
-        except Exception as err:error=str(err)[:130]
+            self.checkpoint()
+        except Exception as err:
+            error=str(err)[:130]
+            self.state['complete']=False
         self.send(dict(end=True,error=error,complete=self.state['complete'],blocked=sorted(self.blocked),log=self.state['log']))

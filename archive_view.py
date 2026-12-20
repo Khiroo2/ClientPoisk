@@ -1,10 +1,11 @@
 import tkinter as tk
+import json
 from tkinter import ttk, filedialog, messagebox
 from threading import Thread, Event
 from queue import Queue, Empty
 from pathlib import Path
 import engine as e
-from social import buttons
+from social import buttons,profiles
 import webbrowser
 from urllib.parse import quote, urlencode
 
@@ -24,9 +25,10 @@ def map_links(city,term):
 
 class Database(ttk.Frame):
     """Панель локальной базы внутри главного окна."""
-    def __init__(self,parent,changed):
+    def __init__(self,parent,changed,search_busy=lambda:False):
         super().__init__(parent)
         self.changed=changed
+        self.search_busy=search_busy
         self.pending=False
         self.queue=Queue()
         self.stop=Event()
@@ -42,8 +44,9 @@ class Database(ttk.Frame):
         self.filter=ttk.Combobox(top,textvariable=self.scope,state='readonly',width=18,
             values=('Подходящие','Все компании','Новый','Написали','Не связываться'))
         self.filter.pack(side='left',padx=8,ipady=1)
-        self.export_btn=ttk.Button(top,text='Экспорт CSV',command=self.export)
+        self.export_btn=ttk.Button(top,text='Экспорт выборки CSV',command=self.export)
         self.export_btn.pack(side='right')
+        ttk.Button(top,text='Резервная копия',command=self.backup).pack(side='right',padx=8)
         self.import_btn=ttk.Menubutton(top,text='Импорт ▾')
         self.import_btn.pack(side='right',padx=8)
         m=tk.Menu(self.import_btn,tearoff=False)
@@ -57,6 +60,7 @@ class Database(ttk.Frame):
         bottom.pack(side='bottom',fill='x',pady=12)
         self.count=ttk.Label(bottom)
         self.count.pack(side='left')
+        ttk.Button(bottom,text='Конфликты',command=self.conflicts).pack(side='left',padx=12)
         self.state=ttk.Combobox(bottom,width=17,state='readonly',values=('Новый','Написали','Не связываться'))
         ttk.Button(bottom,text='Изменить статус',command=self.mark).pack(side='right')
         self.state.pack(side='right',padx=8)
@@ -92,7 +96,7 @@ class Database(ttk.Frame):
         for i,row in self.rows.items():
             name,city,address,phone,site,chat,src,status=row
             if state=='Подходящие':
-                if status!='Новый' or site or not (phone or chat) or e.has_bot(chat): continue
+                if status!='Новый' or site or not profiles(chat) or e.has_bot(chat): continue
             elif state!='Все компании' and state!=status: continue
             if word and word not in ' '.join(row).casefold() and not (word.isdecimal() and word in e.norm(phone)):continue
             self.visible.append(row)
@@ -128,14 +132,18 @@ class Database(ttk.Frame):
         ttk.Button(win,text='Сверить на картах',command=maps).grid(row=len(fields)+1,column=1,pady=8)
 
     def commit(self,action):
-        if self.pending:return False
-        db=e.connect()
+        if self.pending or self.search_busy():
+            messagebox.showinfo('База','Дождитесь завершения поиска или импорта.',parent=self)
+            return False
+        db=None
         try:
+            db=e.connect()
             with db:action(db)
         except Exception as exc:
             messagebox.showerror('База',str(exc),parent=self)
             return False
-        finally:db.close()
+        finally:
+            if db:db.close()
         self.reload()
         self.changed()
         return True
@@ -149,7 +157,8 @@ class Database(ttk.Frame):
                 self.msg.configure(text=f'Статус сохранён • {status}')
 
     def add(self):
-        if self.pending:return
+        if self.pending or self.search_busy():
+            return messagebox.showinfo('База','Дождитесь завершения поиска или импорта.',parent=self)
         win=tk.Toplevel(self);win.title('Контакт');win.transient(self.winfo_toplevel());win.grab_set()
         fields=[]
         for i,key in enumerate(e.COLS[:7]):
@@ -168,6 +177,31 @@ class Database(ttk.Frame):
             if self.commit(write):
                 win.destroy();self.scope.set('Все компании');self.search.set('')
         ttk.Button(win,text='Сохранить',command=save).grid(row=7,column=1,pady=10)
+
+    def conflicts(self):
+        try:
+            db=e.connect()
+            try:rows=db.execute('SELECT source,row_number,reason,payload FROM review_conflicts ORDER BY rowid DESC LIMIT 200').fetchall()
+            finally:db.close()
+        except Exception as err:return messagebox.showerror('Конфликты',str(err),parent=self)
+        if not rows:return messagebox.showinfo('Конфликты','Конфликтов импорта нет.',parent=self)
+        win=tk.Toplevel(self);win.title('Конфликты — ручная проверка')
+        box=tk.Text(win,width=88,height=25,wrap='word',font=('Segoe UI',11))
+        bar=ttk.Scrollbar(win,orient='vertical',command=box.yview)
+        bar.pack(side='right',fill='y');box.configure(yscrollcommand=bar.set);box.pack(fill='both',expand=True)
+        for src,n,reason,payload in rows:
+            text=f"{src} • строка {n or 'OSM'}\n{reason}\n"+' • '.join(json.loads(payload))+'\n\n'
+            box.insert('end',text)
+        box.configure(state='disabled')
+
+    def backup(self):
+        if self.pending or self.search_busy():
+            return messagebox.showinfo('Резервная копия','Сначала завершите поиск или импорт.',parent=self)
+        name=filedialog.asksaveasfilename(parent=self,defaultextension='.zip',initialfile='КлиентПоиск-база.zip',filetypes=[('ZIP','*.zip')])
+        if not name:return
+        try:e.backup(name)
+        except Exception as err:return messagebox.showerror('Резервная копия',str(err),parent=self)
+        self.msg.configure(text='Резервная копия локальной базы и очереди сохранена.')
 
     def export(self):
         if not self.visible:return messagebox.showinfo('Экспорт','Нет строк для экспорта.',parent=self)
@@ -193,7 +227,8 @@ class Database(ttk.Frame):
         self.start(e.ingest_many,paths)
 
     def start(self,fn,*args):
-        if self.pending:return
+        if self.pending or self.search_busy():
+            return messagebox.showinfo('База','Дождитесь завершения поиска или импорта.',parent=self)
         self.pending=True;self.stop.clear()
         self.import_btn.configure(state='disabled')
         self.msg.configure(text='Загрузка…')

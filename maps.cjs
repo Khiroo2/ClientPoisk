@@ -114,7 +114,7 @@ async function load(p,url,id) {
   }
 }
 async function run(ctx,url,id,limit=50) {
-  let checked=0,parsed=0,reason='',blocked=false
+  let checked=0,parsed=0,misses=0,reason='',blocked=false
   const seen=new Set()
   let listing,p
   try{
@@ -149,10 +149,10 @@ async function run(ctx,url,id,limit=50) {
             await sleep(500)
           }
           if(card){parsed++;emit({id,card:{...card,src}})}
-          else emit({id,miss:true})
+          else {misses++;emit({id,miss:true})}
         }catch(err){
           if(/^(доступ|проверка)/.test(err.message)||p.isClosed())throw err
-          emit({id,miss:true})
+          misses++;emit({id,miss:true})
         }
         checked++
         if(checked%40===0){await p.close();p=await ctx.newPage()}
@@ -171,7 +171,8 @@ async function run(ctx,url,id,limit=50) {
   }finally{
     await p?.close().catch(()=>{})
     await listing?.close().catch(()=>{})
-    emit({id,finished:true,blocked,checked,parsed,msg:stopped?'остановлено':parsed+' из '+checked+' • '+reason})
+    const ok=!stopped&&!blocked&&!misses&&['лимит','конец доступной выдачи','нет новых ссылок'].includes(reason)
+    emit({id,finished:true,ok,blocked,checked,parsed,msg:stopped?'остановлено':parsed+' из '+checked+' • '+reason+(misses?' • ошибок '+misses:'')})
   }
 }
 async function main(){

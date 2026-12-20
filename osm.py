@@ -1,5 +1,6 @@
 """Поиск по части города и категории OpenStreetMap."""
 import json, re
+import identity as ident
 from urllib.request import Request, urlopen
 from urllib.parse import urlencode
 from http.client import HTTPException
@@ -85,7 +86,7 @@ def record(city,item):
     def first(*keys):
         return next((t[k].strip() for k in keys if t.get(k)),'')
     address=first('addr:full') or ', '.join(filter(None,[first('addr:street','addr:place'),first('addr:housenumber')]))
-    chat=' • '.join(dict.fromkeys(filter(None,[first('contact:telegram','telegram'),first('contact:vk','contact:vkontakte','vk'),first('contact:email','email'),first('contact:whatsapp')])))
+    chat=ident.join([ident.contact_value(first('contact:telegram','telegram'),'telegram'),ident.contact_value(first('contact:vk','contact:vkontakte','vk'),'vk'),first('contact:email','email'),first('contact:whatsapp')])
     url=f"https://www.openstreetmap.org/{item['type']}/{item['id']}"
     return [first('name:ru','name'),first('addr:city') or city,address,first('contact:phone','phone','mobile'),
             first('contact:website','website','url'),chat,url]
