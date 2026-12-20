@@ -1,0 +1,16 @@
+data/
+leads/
+node_modules/
+__pycache__/
+.venv/
+*.pyc
+*.sqlite*
+*.db
+*.csv
+*.xlsx
+*.log
+*.zip
+*.bak
+queue*.json
+.env*
+STATE.md
